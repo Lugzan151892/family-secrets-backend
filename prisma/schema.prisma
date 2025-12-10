@@ -1,0 +1,154 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+// Looking for ways to speed up your queries, or scale easily with your serverless or edge functions?
+// Try Prisma Accelerate: https://pris.ly/cli/accelerate-init
+
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "mysql"
+}
+
+enum FriendRequestStatus {
+  pending
+  accepted
+  declined
+}
+
+enum ChatType {
+  private
+  group
+}
+
+enum MemberRole {
+  member
+  admin
+}
+
+model User {
+  id                                    Int                                 @id @default(autoincrement())
+  email                                 String                              @unique
+  username                              String                              @unique
+  display_name                          String?
+  avatar_url                            String?
+  bio                                   String?
+  created_at                            DateTime                            @default(now())
+  updated_at                            DateTime                            @updatedAt
+  refresh_token                         RefreshToken?
+
+  sent_requests                         FriendRequest[]                     @relation("sentRequests")
+  received_requests                     FriendRequest[]                     @relation("receivedRequests")
+  friends                               Friend[]                            @relation("userFriends")
+  friends_of                            Friend[]                            @relation("friendOf")
+  blocks                                BlockedUser[]                       @relation("UserBlocks")
+  blocked_by                            BlockedUser[]                       @relation("UserBlockedBy")
+  created_chats                         Chat[]
+  chat_members                          ChatMember[]
+  messages_sent                         ChatMessage[]
+
+  @@map("users")
+}
+
+model RefreshToken {
+  id         String   @id @default(uuid())
+  token      String   @unique
+  user       User     @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  user_id    Int      @unique
+  expires_at DateTime
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+}
+
+model FriendRequest {
+  id                                    Int                                 @id @default(autoincrement())
+  requester                             User                                @relation("sentRequests", fields: [requester_id], references: [id])
+  requester_id                          Int
+  addressee                             User                                @relation("receivedRequests", fields: [addressee_id], references: [id])
+  addressee_id                          Int
+  status                                FriendRequestStatus                 @default(pending)
+  created_at                            DateTime                            @default(now())
+  updated_at                            DateTime                            @updatedAt
+
+  @@map("friend_requests")
+}
+
+model Friend {
+  id                                    Int                                 @id @default(autoincrement())
+  user                                  User                                @relation("userFriends", fields: [user_id], references: [id])
+  user_id                               Int
+  friend                                User                                @relation("friendOf", fields: [friend_id], references: [id])
+  friend_id                             Int
+  created_at                            DateTime                            @default(now())
+
+  @@unique([user_id, friend_id])
+  @@map("friends")
+}
+
+model BlockedUser {
+  id                                    Int                                 @id @default(autoincrement())
+  user                                  User                                @relation("UserBlocks", fields: [user_id], references: [id])
+  user_id                               Int
+  target_user                           User                                @relation("UserBlockedBy", fields: [target_user_id], references: [id])
+  target_user_id                        Int
+  created_at                            DateTime                            @default(now())
+
+  @@unique([user_id, target_user_id])
+  @@map("blocked_users")
+}
+
+model Chat {
+  id                                    Int                                 @id @default(autoincrement())
+  type                                  ChatType
+  title                                 String?
+  creator                               User                                @relation(fields: [creator_id], references: [id])
+  creator_id                            Int
+  created_at                            DateTime                            @default(now())
+  updated_at                            DateTime                            @updatedAt
+
+  members   ChatMember[]
+  messages  ChatMessage[]
+
+  @@map("chats")
+}
+
+model ChatMember {
+  id                                    Int                                 @id @default(autoincrement())
+  chat                                  Chat                                @relation(fields: [chat_id], references: [id])
+  chat_id                               Int
+  user                                  User                                @relation(fields: [user_id], references: [id])
+  user_id                               Int
+  role                                  MemberRole
+  joined_at                             DateTime                            @default(now())
+
+  @@unique([chat_id, user_id])
+  @@map("chat_members")
+}
+
+enum MessageType {
+  text
+  call
+  system
+}
+
+model ChatMessage {
+  id                                    Int                                 @id @default(autoincrement())
+  chat                                  Chat                                @relation(fields: [chat_id], references: [id])
+  chat_id                               Int
+  sender                                User                                @relation(fields: [sender_id], references: [id])
+  sender_id                             Int
+  type                                  MessageType                         @default(text)
+  content                               String
+  reply_to_message                      ChatMessage?                        @relation("ReplyRelation", fields: [reply_to_message_id], references: [id])
+  reply_to_message_id                   Int?
+  replies                               ChatMessage[]                       @relation("ReplyRelation")
+  created_at                            DateTime                            @default(now())
+  edited_at                             DateTime?
+  deleted_at                            DateTime?
+
+  @@index([chat_id])
+  @@map("chat_messages")
+}
