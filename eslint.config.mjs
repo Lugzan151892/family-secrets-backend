@@ -44,6 +44,12 @@ export default tseslint.config(
           ignoreRestSiblings: true,
         },
       ],
+      '@typescript-eslint/no-unsafe-member-access': [
+        'error',
+        {
+          ignoreDeclaredType: true,
+        },
+      ],
     },
   },
 );

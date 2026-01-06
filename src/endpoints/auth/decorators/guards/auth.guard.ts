@@ -47,7 +47,7 @@ export class AuthGuard implements CanActivate {
         return true;
 
       case EAUTH_MODE.AUTHENTICATED:
-        if (!user.user) {
+        if (!user?.user) {
           throw new HttpException(
             {
               message: 'Только для авторизованных пользователей.',
@@ -59,7 +59,7 @@ export class AuthGuard implements CanActivate {
         return true;
 
       case EAUTH_MODE.ADMIN:
-        if (!user.user) {
+        if (!user?.user) {
           throw new HttpException(
             {
               message: 'Только для авторизованных пользователей.',
@@ -68,7 +68,7 @@ export class AuthGuard implements CanActivate {
             HttpStatus.UNAUTHORIZED,
           );
         }
-        if (!user.user.admin) {
+        if (user.user.role !== 'god') {
           throw new HttpException(
             { message: 'Недостаточно прав доступа.', info: { type: 'admin' } },
             HttpStatus.FORBIDDEN,

@@ -6,6 +6,7 @@
 
 generator client {
   provider = "prisma-client"
+  engineType = "binary"
   output   = "../generated/prisma"
 }
 
@@ -29,16 +30,25 @@ enum MemberRole {
   admin
 }
 
+enum UserRole {
+  god
+  user
+}
+
 model User {
   id                                    Int                                 @id @default(autoincrement())
   email                                 String                              @unique
-  username                              String                              @unique
+  username                              String?                             @unique
+  password                              String
   display_name                          String?
   avatar_url                            String?
   bio                                   String?
   created_at                            DateTime                            @default(now())
   updated_at                            DateTime                            @updatedAt
   refresh_token                         RefreshToken?
+  role                                  UserRole                            @default(user)
+  last_login                            DateTime?
+  last_ip                               String?
 
   sent_requests                         FriendRequest[]                     @relation("sentRequests")
   received_requests                     FriendRequest[]                     @relation("receivedRequests")

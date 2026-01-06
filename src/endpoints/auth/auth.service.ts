@@ -6,13 +6,21 @@ import {
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
-import Redis from 'ioredis';
-import * as bcrypt from 'bcrypt';
-import * as nodemailer from 'nodemailer';
-import { InjectRedis } from '@nestjs-modules/ioredis';
+import bcrypt from 'bcrypt';
+import nodemailer from 'nodemailer';
 import { Request } from 'express';
 import { getIpFromRequest } from '@/utils/request';
 import { prisma } from '../../../lib/prisma';
+import SMTPTransport from 'nodemailer/lib/smtp-transport';
+import { Inject } from '@nestjs/common';
+import { RedisClientType } from 'redis';
+import { REDIS_CLIENT } from '@/redis/redis.provider';
+
+type TRequestWithCookies = Request & {
+  cookies: {
+    refresh_token?: string;
+  };
+};
 
 const USER_COMMON_SELECT = {
   id: true,
@@ -20,30 +28,21 @@ const USER_COMMON_SELECT = {
   username: true,
   created_at: true,
   updated_at: true,
+  role: true,
 } as const;
 
-const REDIS_TTL = 60 * 60 * 24 * 3;
+const REDIS_TTL = 30 * 24 * 60 * 60 * 1000;
 
 @Injectable()
 export class AuthService {
   constructor(
     private readonly jwtService: JwtService,
     private readonly configService: ConfigService,
-    @InjectRedis() private readonly redis: Redis,
+    @Inject(REDIS_CLIENT)
+    private readonly redis: RedisClientType,
   ) {}
 
-  generateAccessToken(userId: number): string {
-    const token = this.jwtService.sign(
-      { user_id: userId },
-      {
-        secret: this.configService.get('JWT_SECRET'),
-        expiresIn: '5m',
-      },
-    );
-    return token;
-  }
-
-  async getAccessTokenData(token: string): Promise<{ userId: number } | null> {
+  async getTokenData(token: string): Promise<{ userId: number } | null> {
     try {
       const decoded: { user_id: number } = await this.jwtService.verifyAsync(
         token,
@@ -57,34 +56,24 @@ export class AuthService {
     }
   }
 
-  async getRefreshTokenData(token: string): Promise<{ userId: number } | null> {
-    try {
-      const decoded: { user_id: number } = await this.jwtService.verifyAsync(
-        token,
-        {
-          secret: this.configService.get('JWT_SECRET'),
-        },
-      );
-      return { userId: decoded.user_id };
-    } catch (_: any) {
-      return null;
-    }
-  }
-
-  async generateRefreshToken(userId: number): Promise<string> {
+  async generateToken(userId: number, type: 'access' | 'refresh' = 'access') {
     const token = this.jwtService.sign(
       { user_id: userId },
       {
         secret: this.configService.get('JWT_SECRET'),
-        expiresIn: '30d',
+        expiresIn: type === 'access' ? '5m' : '30d',
       },
     );
+
+    if (type === 'access') {
+      return token;
+    }
 
     const savedToken = await prisma.refreshToken.create({
       data: {
         token: token,
         /** 30 days */
-        expires_at: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+        expires_at: new Date(Date.now() + REDIS_TTL),
         user: {
           connect: {
             id: userId,
@@ -97,7 +86,7 @@ export class AuthService {
   }
 
   async updateAccessToken(refreshToken: string) {
-    const decoded = this.jwtService.verify(refreshToken);
+    const decoded: { user_id: number } = this.jwtService.verify(refreshToken);
 
     const savedToken = await prisma.refreshToken.findUnique({
       where: {
@@ -115,7 +104,7 @@ export class AuthService {
       throw new UnauthorizedException('Invalid refresh token');
     }
 
-    const accessToken = this.generateAccessToken(user.id);
+    const accessToken = this.generateToken(user.id);
 
     return accessToken;
   }
@@ -139,7 +128,7 @@ export class AuthService {
       },
     });
 
-    const admins: string = this.configService.get('ADMINS');
+    const admins: string | undefined = this.configService.get('ADMINS');
     const adminsList = (admins || '').split(',');
 
     if (userExist) {
@@ -154,17 +143,17 @@ export class AuthService {
 
     const hashedPassword = await bcrypt.hash(password, 10);
 
-    const createdUser = await this.prisma.user.create({
+    const createdUser = await prisma.user.create({
       data: {
         email: email,
         password: hashedPassword,
-        admin: adminsList.includes(email),
+        role: adminsList.includes(email) ? 'god' : 'user',
       },
       select: USER_COMMON_SELECT,
     });
 
-    const refreshToken = await this.generateRefreshToken(createdUser.id);
-    const accessToken = this.generateAccessToken(createdUser.id);
+    const refreshToken = await this.generateToken(createdUser.id, 'refresh');
+    const accessToken = this.generateToken(createdUser.id);
 
     return {
       user: createdUser,
@@ -174,7 +163,7 @@ export class AuthService {
   }
 
   async login(email: string, password: string) {
-    const user = await this.prisma.user.findUnique({
+    const user = await prisma.user.findUnique({
       where: {
         email: email,
       },
@@ -201,24 +190,24 @@ export class AuthService {
 
     let refreshToken: string;
 
-    const savedToken = await this.prisma.refreshToken.findUnique({
+    const savedToken = await prisma.refreshToken.findUnique({
       where: {
         user_id: user.id,
       },
     });
 
-    const accessToken = this.generateAccessToken(user.id);
+    const accessToken = this.generateToken(user.id);
     const now = new Date();
 
     if (savedToken && savedToken.expires_at > now) {
       refreshToken = savedToken.token;
     } else {
       if (savedToken) {
-        await this.prisma.refreshToken.delete({
+        await prisma.refreshToken.delete({
           where: { user_id: user.id },
         });
       }
-      refreshToken = await this.generateRefreshToken(user.id);
+      refreshToken = await this.generateToken(user.id, 'refresh');
     }
 
     return {
@@ -228,7 +217,7 @@ export class AuthService {
   }
 
   async checkUserPassword(email: string, password: string) {
-    const user = await this.prisma.user.findUnique({
+    const user = await prisma.user.findUnique({
       where: {
         email: email,
       },
@@ -244,9 +233,7 @@ export class AuthService {
       );
     }
 
-    const passwordsMatch =
-      (user.isGoogle && !user.is_password_created) ||
-      (await bcrypt.compare(password, user.password));
+    const passwordsMatch = await bcrypt.compare(password, user.password);
 
     if (!passwordsMatch) {
       throw new HttpException(
@@ -261,49 +248,33 @@ export class AuthService {
   }
 
   async updateUserSystemData(userId: number, userIp?: string) {
-    await this.prisma.user.update({
+    await prisma.user.update({
       where: { id: userId },
       data: {
         last_login: new Date(),
         last_ip: userIp || undefined,
       },
     });
-
-    const existing = userIp
-      ? await this.prisma.userIpLog.findUnique({
-          where: {
-            userId_ip: {
-              userId,
-              ip: userIp,
-            },
-          },
-        })
-      : null;
-
-    if (!existing && userIp) {
-      await this.prisma.userIpLog.create({
-        data: {
-          userId,
-          ip: userIp,
-        },
-      });
-    }
   }
 
-  async getUserFromTokens(request: Request): Promise<{
-    user?: {
-      id: number;
-      email: string;
-      created_at: string;
-      updated_at: true;
-      admin: true;
-    };
-    accessToken?: string;
-    refreshToken?: string;
-    userIp: string;
-  }> {
+  async getUserFromTokens(request: Request): Promise<
+    | {
+        user?: {
+          id: number;
+          email: string;
+          created_at: string | Date;
+          updated_at: string | Date;
+          role: 'god' | 'user';
+        };
+        accessToken?: string;
+        refreshToken?: string;
+        userIp?: string;
+      }
+    | undefined
+  > {
     const accessToken = request.headers['authorization']?.split(' ')[1];
-    const refreshToken = request.cookies['refresh_token'];
+    const req = request as TRequestWithCookies;
+    const refreshToken = req.cookies.refresh_token;
     const userIp = getIpFromRequest(request);
 
     if (!accessToken && !refreshToken) {
@@ -312,17 +283,24 @@ export class AuthService {
       };
     }
 
-    let user = null;
+    let user: {
+      id: number;
+      email: string;
+      username: string | null;
+      created_at: string | Date;
+      updated_at: string | Date;
+      role: 'god' | 'user';
+    } | null = null;
 
     if (accessToken) {
-      const tokenData = await this.getAccessTokenData(accessToken);
+      const tokenData = await this.getTokenData(accessToken);
 
       user = tokenData
-        ? await this.prisma.user.findUnique({
+        ? await prisma.user.findUnique({
             where: {
               id: tokenData.userId,
             },
-            select: USER_FULL_PROFILE_SELECT,
+            select: USER_COMMON_SELECT,
           })
         : null;
     }
@@ -337,13 +315,13 @@ export class AuthService {
     }
 
     if (refreshToken) {
-      const refreshData = await this.getRefreshTokenData(refreshToken);
+      const refreshData = await this.getTokenData(refreshToken);
       user = refreshData
-        ? await this.prisma.user.findUnique({
+        ? await prisma.user.findUnique({
             where: {
               id: refreshData.userId,
             },
-            select: USER_FULL_PROFILE_SELECT,
+            select: USER_COMMON_SELECT,
           })
         : null;
 
@@ -353,7 +331,7 @@ export class AuthService {
         };
       }
 
-      const savedRefresh = await this.prisma.refreshToken.findUnique({
+      const savedRefresh = await prisma.refreshToken.findUnique({
         where: {
           user_id: user.id,
         },
@@ -367,7 +345,7 @@ export class AuthService {
       }
 
       if (savedRefresh && savedRefresh.expires_at < now) {
-        await this.prisma.refreshToken.delete({
+        await prisma.refreshToken.delete({
           where: { user_id: user.id },
         });
 
@@ -376,7 +354,7 @@ export class AuthService {
         };
       }
 
-      const accessToken = this.generateAccessToken(user.id);
+      const accessToken = await this.generateToken(user.id);
 
       await this.updateUserSystemData(user.id, userIp);
 
@@ -392,14 +370,14 @@ export class AuthService {
   async logout(request: Request) {
     const user = await this.getUserFromTokens(request);
     if (user) {
-      const tokenExists = await this.prisma.refreshToken.findUnique({
-        where: { user_id: user.user.id },
+      const tokenExists = await prisma.refreshToken.findUnique({
+        where: { user_id: user.user?.id },
       });
 
       if (tokenExists) {
-        await this.prisma.refreshToken.delete({
+        await prisma.refreshToken.delete({
           where: {
-            user_id: user.user.id,
+            user_id: user.user?.id,
           },
         });
       }
@@ -417,7 +395,7 @@ export class AuthService {
     email: string,
     userShouldExist?: boolean,
   ): Promise<void> {
-    const userExist = await this.prisma.user.findUnique({
+    const userExist = await prisma.user.findUnique({
       where: {
         email: email,
       },
@@ -441,7 +419,7 @@ export class AuthService {
     const code = this.generateEmailCode();
     const key = `verification:${email}`;
 
-    await this.redis.set(key, code, 'EX', 300);
+    await this.redis.set(key, code, { EX: 300 });
 
     await this.sendEmail(email, code);
   }
@@ -450,11 +428,15 @@ export class AuthService {
     const key = `verification:${email}`;
     const storedCode = await this.redis.get(key);
 
-    return storedCode === code || true;
+    if (!storedCode || storedCode !== code) return false;
+
+    await this.redis.del(key);
+
+    return true;
   }
 
   async checkRestoreCode(email: string, code: string) {
-    const userExist = await this.prisma.user.findUnique({
+    const userExist = await prisma.user.findUnique({
       where: {
         email: email,
       },
@@ -498,7 +480,7 @@ export class AuthService {
       );
     }
 
-    const userExist = await this.prisma.user.findUnique({
+    const userExist = await prisma.user.findUnique({
       where: {
         email: email,
       },
@@ -516,13 +498,12 @@ export class AuthService {
 
     const hashedPassword = await bcrypt.hash(password, 10);
 
-    const updatedUser = await this.prisma.user.update({
+    const updatedUser = await prisma.user.update({
       where: {
         email: email,
       },
       data: {
         password: hashedPassword,
-        is_password_created: true,
       },
     });
 
@@ -537,9 +518,10 @@ export class AuthService {
     const mailPort = this.configService.get<string>('MAIL_PORT');
     const mailUser = this.configService.get<string>('MAIL_USER');
     const mailPass = this.configService.get<string>('MAIL_PASS');
-    const transporter = nodemailer.createTransport({
+
+    const transporter = nodemailer.createTransport<SMTPTransport.Options>({
       host: mailHost,
-      port: mailPort,
+      port: Number(mailPort),
       secure: false,
       auth: {
         user: mailUser,
@@ -550,7 +532,7 @@ export class AuthService {
       },
       logger: true,
       debug: true,
-    });
+    } as SMTPTransport.Options);
 
     await transporter.sendMail({
       from: '"Gradior AI" <no-reply@interviewready.ru>',
@@ -558,57 +540,5 @@ export class AuthService {
       subject: 'Verification Code',
       text: `Your verification code is: ${code}`,
     });
-  }
-
-  async googleLogin(googleUser: {
-    provider: string;
-    providerId: string;
-    email: string;
-    username: string;
-  }) {
-    if (!googleUser.email) {
-      throw new HttpException(
-        'Google account has no email!',
-        HttpStatus.BAD_REQUEST,
-      );
-    }
-
-    let user = await this.prisma.user.findUnique({
-      where: { email: googleUser.email },
-    });
-
-    if (!user) {
-      user = await this.prisma.user.create({
-        data: {
-          email: googleUser.email,
-          username: googleUser.username,
-          password: '',
-          isGoogle: true,
-        },
-      });
-    }
-
-    const accessToken = this.generateAccessToken(user.id);
-    let refreshToken: string;
-
-    const savedToken = await this.prisma.refreshToken.findUnique({
-      where: { user_id: user.id },
-    });
-
-    const now = new Date();
-    if (savedToken && savedToken.expires_at > now) {
-      refreshToken = savedToken.token;
-    } else {
-      if (savedToken) {
-        await this.prisma.refreshToken.delete({ where: { user_id: user.id } });
-      }
-      refreshToken = await this.generateRefreshToken(user.id);
-    }
-
-    return {
-      user,
-      accessToken,
-      refreshToken,
-    };
   }
 }
